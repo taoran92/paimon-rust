@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 
 use super::partial_update::SEQUENCE_GROUP_SORT_ORDER_SUFFIX;
-use crate::spec::core_options::IGNORE_DELETE_FALLBACK_KEYS;
+use crate::spec::core_options::{BUCKET_KEY_OPTION, IGNORE_DELETE_FALLBACK_KEYS};
 use crate::spec::{CoreOptions, DataField, DataType, VarCharType};
 
 const MERGE_ENGINE_OPTION: &str = "merge-engine";
@@ -313,6 +313,57 @@ const FIELD_SCOPED_RENAMEABLE_SUFFIXES: [&str; 7] = [
 /// Mirrors case 3 of Java `SchemaManager.applyRenameColumnsToOptions`.
 const FIELD_SCOPED_FIELD_LIST_SUFFIXES: [&str; 2] = [SEQUENCE_GROUP_SUFFIX, NESTED_KEY_SUFFIX];
 
+fn split_field_list_option_key(key: &str) -> Option<(&str, &'static str)> {
+    let key = key.strip_prefix(FIELDS_PREFIX)?;
+    FIELD_SCOPED_FIELD_LIST_SUFFIXES
+        .into_iter()
+        .chain(std::iter::once(SEQUENCE_GROUP_SORT_ORDER_SUFFIX))
+        .find_map(|suffix| key.strip_suffix(suffix).map(|fields| (fields, suffix)))
+}
+
+/// Return the top-level column names in an option's key and value, respectively.
+pub(crate) fn column_list_option_fields<'a>(
+    key: &'a str,
+    value: &'a str,
+    rename_source: Option<&str>,
+) -> Option<[Vec<&'a str>; 2]> {
+    let split_list = |list: &'a str| {
+        list.split(',').map(move |field| {
+            // A temporary name may include whitespace that was written by an earlier rename.
+            if rename_source == Some(field) {
+                field
+            } else {
+                field.trim()
+            }
+        })
+    };
+    if key == BUCKET_KEY_OPTION {
+        return Some([
+            Vec::new(),
+            split_list(value).filter(|name| !name.is_empty()).collect(),
+        ]);
+    }
+
+    let (fields, suffix) = split_field_list_option_key(key)?;
+    let lists = match suffix {
+        // This key names a single parent column. Its value names children of that column.
+        NESTED_KEY_SUFFIX => [vec![fields], Vec::new()],
+        SEQUENCE_GROUP_SUFFIX => [split_list(fields).collect(), split_list(value).collect()],
+        _ => [split_list(fields).collect(), Vec::new()],
+    };
+    Some(lists)
+}
+
+pub(crate) fn renamed_field_list_option_key(
+    key: &str,
+    old: &str,
+    new: &str,
+) -> Option<(String, &'static str)> {
+    let (fields, suffix) = split_field_list_option_key(key)?;
+    let renamed = rename_in_field_list(fields, old, new);
+    Some((format!("{FIELDS_PREFIX}{renamed}{suffix}"), suffix))
+}
+
 /// Rename a column inside field-scoped option keys (and, for field-list
 /// options, values), mirroring Java `SchemaManager.applyRenameColumnsToOptions`:
 ///
@@ -336,26 +387,16 @@ pub(crate) fn rename_field_scoped_options(
     // options that don't reference `old` must stay untouched.
     let mut rewritten = Vec::new();
     for (key, value) in options.iter() {
-        let Some(suffix) = FIELD_SCOPED_FIELD_LIST_SUFFIXES
-            .iter()
-            .chain(std::iter::once(&SEQUENCE_GROUP_SORT_ORDER_SUFFIX))
-            .find(|suffix| key.starts_with(FIELDS_PREFIX) && key.ends_with(**suffix))
-        else {
+        let Some((new_key, suffix)) = renamed_field_list_option_key(key, old, new) else {
             continue;
         };
-        let key_fields = &key[FIELDS_PREFIX.len()..key.len() - suffix.len()];
-        let new_key_fields = rename_in_field_list(key_fields, old, new);
-        let new_value = if *suffix == SEQUENCE_GROUP_SORT_ORDER_SUFFIX {
+        let new_value = if suffix == SEQUENCE_GROUP_SORT_ORDER_SUFFIX {
             value.clone()
         } else {
             rename_in_field_list(value, old, new)
         };
-        if new_key_fields != key_fields || new_value != *value {
-            rewritten.push((
-                key.clone(),
-                format!("{FIELDS_PREFIX}{new_key_fields}{suffix}"),
-                new_value,
-            ));
+        if new_key != *key || new_value != *value {
+            rewritten.push((key.clone(), new_key, new_value));
         }
     }
     for (old_key, new_key, new_value) in rewritten {

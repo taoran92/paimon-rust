@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::spec::aggregation::{column_list_option_fields, renamed_field_list_option_key};
 use crate::spec::core_options::{
     first_row_supports_changelog_producer, ChangelogProducer, CoreOptions, MergeEngine,
     BLOB_DESCRIPTOR_FIELD_FALLBACK, BLOB_DESCRIPTOR_FIELD_OPTION, BLOB_FIELD_OPTION,
@@ -449,13 +450,24 @@ impl TableSchema {
         // Operate on an owned field list, then write it back.
         let mut fields = std::mem::take(&mut new_schema.fields);
         let mut highest_field_id = new_schema.highest_field_id;
+        // Keep renamed sequence fields separate until the final schema is published.
+        let mut renamed_sequence_fields: Option<Vec<String>> = None;
+        let mut column_list_checks: Vec<ColumnListRenameCheck> = Vec::new();
 
         for change in changes {
             match change {
                 SchemaChange::SetOption { key, value } => {
+                    if key == SEQUENCE_FIELD_OPTION {
+                        renamed_sequence_fields = None;
+                    }
+                    column_list_checks.retain(|check| check.key != key);
                     new_schema.options.insert(key, value);
                 }
                 SchemaChange::RemoveOption { key } => {
+                    if key == SEQUENCE_FIELD_OPTION {
+                        renamed_sequence_fields = None;
+                    }
+                    column_list_checks.retain(|check| check.key != key);
                     new_schema.options.remove(&key);
                 }
                 SchemaChange::UpdateComment { comment } => {
@@ -550,17 +562,50 @@ impl TableSchema {
                             column: new_name,
                         });
                     }
+                    if name != new_name {
+                        if let Some(sequence_fields) = &mut renamed_sequence_fields {
+                            rename_in_keys(sequence_fields, name, &new_name);
+                        } else {
+                            let core_options = new_schema.core_options();
+                            let sequence_fields = core_options.sequence_fields();
+                            if sequence_fields.contains(&name) {
+                                let mut sequence_fields: Vec<_> =
+                                    sequence_fields.into_iter().map(str::to_owned).collect();
+                                rename_in_keys(&mut sequence_fields, name, &new_name);
+                                renamed_sequence_fields = Some(sequence_fields);
+                            }
+                        }
+                    }
+                    // Other column lists are still stored as strings. Record their bindings
+                    // before a comma in a temporary name can split an entry into several.
+                    if new_name.contains(',')
+                        && renamed_sequence_fields
+                            .as_ref()
+                            .is_some_and(|sequence_fields| sequence_fields.contains(&new_name))
+                    {
+                        for (key, value) in &new_schema.options {
+                            if column_list_checks.iter().any(|check| check.key == *key) {
+                                continue;
+                            }
+                            if let Some(check) =
+                                ColumnListRenameCheck::for_column(key, value, &fields, name)
+                            {
+                                column_list_checks.push(check);
+                            }
+                        }
+                    }
+                    for check in &mut column_list_checks {
+                        if let Some((key, _)) =
+                            renamed_field_list_option_key(&check.key, name, &new_name)
+                        {
+                            check.key = key;
+                        }
+                    }
                     fields[idx] = fields[idx].clone().with_name(new_name.clone());
                     rename_in_keys(&mut new_schema.primary_keys, name, &new_name);
                     rename_in_option_list(
                         &mut new_schema.options,
                         BUCKET_KEY_OPTION,
-                        name,
-                        &new_name,
-                    );
-                    rename_in_option_list(
-                        &mut new_schema.options,
-                        SEQUENCE_FIELD_OPTION,
                         name,
                         &new_name,
                     );
@@ -609,7 +654,11 @@ impl TableSchema {
                                 ),
                             });
                         }
-                        if core_options.sequence_fields().contains(&name) {
+                        let is_sequence_field = renamed_sequence_fields.as_ref().map_or_else(
+                            || core_options.sequence_fields().contains(&name),
+                            |sequence_fields| sequence_fields.iter().any(|field| field == name),
+                        );
+                        if is_sequence_field {
                             return Err(crate::Error::Unsupported {
                                 message: format!(
                                     "Cannot drop column '{name}' referenced by '{SEQUENCE_FIELD_OPTION}'"
@@ -776,6 +825,32 @@ impl TableSchema {
                 SchemaChange::UpdateColumnPosition { column_move } => {
                     apply_move(&mut fields, &column_move, full_name)?;
                 }
+            }
+        }
+
+        if let Some(sequence_fields) = renamed_sequence_fields {
+            if let Some(name) = sequence_fields
+                .iter()
+                .find(|name| name.contains(',') || name.trim() != name.as_str())
+            {
+                return Err(crate::Error::ConfigInvalid {
+                    message: format!(
+                        "Cannot represent column '{name}' in '{SEQUENCE_FIELD_OPTION}'."
+                    ),
+                });
+            }
+            new_schema
+                .options
+                .insert(SEQUENCE_FIELD_OPTION.to_string(), sequence_fields.join(","));
+        }
+        for check in column_list_checks {
+            if !check.bindings_preserved(&new_schema.options, &fields) {
+                return Err(crate::Error::ConfigInvalid {
+                    message: format!(
+                        "Cannot preserve column bindings in '{}' through a sequence field rename.",
+                        check.key
+                    ),
+                });
             }
         }
 
@@ -980,8 +1055,64 @@ fn rename_in_keys(keys: &mut [String], old: &str, new: &str) {
     }
 }
 
-/// Rename a column inside a comma-separated column-list option (`bucket-key`,
-/// `sequence.field`), if the option is set and references the column.
+enum ColumnListField {
+    Id(i32),
+    UnresolvedName(String),
+}
+
+/// Remember bindings for an option at risk of being split by a comma in a renamed column.
+/// An explicit SET or RESET replaces the option and clears its check.
+struct ColumnListRenameCheck {
+    key: String,
+    fields: [Vec<ColumnListField>; 2],
+    literal_value: Option<String>,
+}
+
+impl ColumnListRenameCheck {
+    fn for_column(key: &str, value: &str, fields: &[DataField], name: &str) -> Option<Self> {
+        let lists = column_list_option_fields(key, value, Some(name))?;
+        if !lists.iter().flatten().any(|&column| column == name) {
+            return None;
+        }
+        Some(Self {
+            key: key.to_owned(),
+            literal_value: lists[1].is_empty().then(|| value.to_owned()),
+            fields: lists.map(|list| {
+                list.into_iter()
+                    .map(|column| match field_index(fields, column) {
+                        Some(index) => ColumnListField::Id(fields[index].id()),
+                        None => ColumnListField::UnresolvedName(column.to_owned()),
+                    })
+                    .collect()
+            }),
+        })
+    }
+
+    fn bindings_preserved(&self, options: &HashMap<String, String>, fields: &[DataField]) -> bool {
+        let Some(value) = options.get(&self.key) else {
+            return false;
+        };
+        let Some(lists) = column_list_option_fields(&self.key, value, None) else {
+            return false;
+        };
+        self.literal_value
+            .as_ref()
+            .is_none_or(|original| original == value)
+            && self.fields.iter().zip(lists).all(|(expected, actual)| {
+                expected.len() == actual.len()
+                    && expected
+                        .iter()
+                        .zip(actual)
+                        .all(|(expected, name)| match expected {
+                            ColumnListField::Id(id) => field_index(fields, name)
+                                .is_some_and(|index| fields[index].id() == *id),
+                            ColumnListField::UnresolvedName(original) => original == name,
+                        })
+            })
+    }
+}
+
+/// Rename a column inside a comma-separated bucket key option.
 ///
 /// Mirrors Java `SchemaManager.applyRenameColumnsToOptions`.
 fn rename_in_option_list(
@@ -5532,6 +5663,159 @@ mod tests {
             new_schema.options().get("fields.tag.list-agg-delimiter"),
             None
         );
+    }
+
+    #[test]
+    fn test_sequence_field_rename_preserves_list_members() {
+        use crate::spec::SchemaChange;
+
+        let table = TableSchema::new(
+            0,
+            &Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .column("ts", DataType::Int(IntType::new()))
+                .column(" ts ", DataType::Int(IntType::new()))
+                .column("a", DataType::Int(IntType::new()))
+                .column("b", DataType::Int(IntType::new()))
+                .column("c", DataType::Int(IntType::new()))
+                .primary_key(["id"])
+                .option(SEQUENCE_FIELD_OPTION, "a, ts ")
+                .build()
+                .unwrap(),
+        );
+
+        let unrelated = table
+            .apply_changes(vec![SchemaChange::rename_column(
+                " ts ".into(),
+                "b,c".into(),
+            )])
+            .unwrap();
+        assert_eq!(unrelated.options()[SEQUENCE_FIELD_OPTION], "a, ts ");
+
+        let empty = table
+            .apply_changes(vec![SchemaChange::rename_column("ts".into(), "".into())])
+            .unwrap();
+        assert_eq!(empty.options()[SEQUENCE_FIELD_OPTION], "a,");
+
+        for final_name in ["b,c", " b "] {
+            let error = table
+                .apply_changes(vec![SchemaChange::rename_column(
+                    "ts".into(),
+                    final_name.into(),
+                )])
+                .unwrap_err();
+            assert!(matches!(error, crate::Error::ConfigInvalid { message }
+                if message == format!("Cannot represent column '{final_name}' in '{SEQUENCE_FIELD_OPTION}'.")));
+        }
+
+        for temporary in ["tmp", " b ", "b,c"] {
+            let rename = SchemaChange::rename_column("ts".into(), temporary.into());
+            let updated = table
+                .apply_changes(vec![
+                    rename.clone(),
+                    SchemaChange::rename_column(temporary.into(), "stamp".into()),
+                ])
+                .unwrap();
+            assert_eq!(updated.options()[SEQUENCE_FIELD_OPTION], "a,stamp");
+
+            let dropped = table
+                .apply_changes(vec![
+                    rename.clone(),
+                    SchemaChange::drop_column(temporary.into()),
+                ])
+                .unwrap_err();
+            assert!(dropped
+                .to_string()
+                .contains("referenced by 'sequence.field'"));
+
+            let reset = table
+                .apply_changes(vec![
+                    rename.clone(),
+                    SchemaChange::remove_option(SEQUENCE_FIELD_OPTION.into()),
+                    SchemaChange::drop_column(temporary.into()),
+                ])
+                .unwrap();
+            assert!(!reset.options().contains_key(SEQUENCE_FIELD_OPTION));
+
+            let replaced = table
+                .apply_changes(vec![
+                    rename,
+                    SchemaChange::set_option(SEQUENCE_FIELD_OPTION.into(), "b".into()),
+                ])
+                .unwrap();
+            assert_eq!(replaced.options()[SEQUENCE_FIELD_OPTION], "b");
+        }
+    }
+
+    #[test]
+    fn test_sequence_field_rename_guards_other_column_lists() {
+        use crate::spec::SchemaChange;
+
+        for (key, value, rewritten_key, primary_keys) in [
+            (
+                BUCKET_KEY_OPTION,
+                "ts",
+                BUCKET_KEY_OPTION,
+                vec!["id", "ts", "b", "c", "other"],
+            ),
+            (
+                BUCKET_KEY_OPTION,
+                " ts ",
+                BUCKET_KEY_OPTION,
+                vec!["id", "ts", "b", "c", "other"],
+            ),
+            (
+                "fields.ts.sequence-group",
+                "v",
+                "fields.first,c.sequence-group",
+                vec!["id"],
+            ),
+            (
+                "fields. ts .sequence-group",
+                "v",
+                "fields. ts .sequence-group",
+                vec!["id"],
+            ),
+            (
+                "fields.b.sequence-group",
+                "ts,v",
+                "fields.first.sequence-group",
+                vec!["id"],
+            ),
+        ] {
+            let table = TableSchema::new(
+                0,
+                &Schema::builder()
+                    .column("id", DataType::Int(IntType::new()))
+                    .column("ts", DataType::Int(IntType::new()))
+                    .column("b", DataType::Int(IntType::new()))
+                    .column("c", DataType::Int(IntType::new()))
+                    .column("v", DataType::Int(IntType::new()))
+                    .column("other", DataType::Int(IntType::new()))
+                    .primary_key(primary_keys)
+                    .option("bucket", "8")
+                    .option(MERGE_ENGINE_OPTION, "partial-update")
+                    .option(SEQUENCE_FIELD_OPTION, "b,ts")
+                    .option(key, value)
+                    .build()
+                    .unwrap(),
+            );
+
+            let mut renames = vec![
+                SchemaChange::rename_column("ts".into(), "b,c".into()),
+                SchemaChange::rename_column("b,c".into(), "stamp".into()),
+                SchemaChange::rename_column("other".into(), "ts".into()),
+                SchemaChange::rename_column("b".into(), "first".into()),
+            ];
+            let error = table.apply_changes(renames.clone()).unwrap_err();
+            assert!(matches!(error, crate::Error::ConfigInvalid { message }
+                if message.contains(&format!("Cannot preserve column bindings in '{rewritten_key}'"))));
+
+            renames.push(SchemaChange::remove_option(rewritten_key.into()));
+            let reset = table.apply_changes(renames).unwrap();
+            assert!(!reset.options().contains_key(rewritten_key));
+            assert_eq!(reset.options()[SEQUENCE_FIELD_OPTION], "first,stamp");
+        }
     }
 
     #[test]
