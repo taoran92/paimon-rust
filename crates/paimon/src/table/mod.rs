@@ -1133,10 +1133,16 @@ impl Table {
 
     fn historical_field_options(&self, historical_schema: &TableSchema) -> HashMap<String, String> {
         use crate::spec::{
-            BLOB_DESCRIPTOR_FIELD_FALLBACK, BLOB_DESCRIPTOR_FIELD_OPTION, BLOB_FIELD_OPTION,
-            BLOB_VIEW_FIELD_OPTION,
+            restore_renamed_partial_update_options, BLOB_DESCRIPTOR_FIELD_FALLBACK,
+            BLOB_DESCRIPTOR_FIELD_OPTION, BLOB_FIELD_OPTION, BLOB_VIEW_FIELD_OPTION,
         };
         let mut options = self.schema.options().clone();
+        restore_renamed_partial_update_options(
+            historical_schema,
+            &self.schema,
+            &self.applied_dynamic_option_keys,
+            &mut options,
+        );
         // Canonical and fallback keys form one override group in Java
         // AbstractFileStoreTable.excludeCurrentSchemaFieldOptions.
         for keys in [

@@ -201,7 +201,7 @@ async fn resolve_tag(tag_manager: &TagManager, name: &str) -> crate::Result<Snap
 mod tests {
     use crate::catalog::Identifier;
     use crate::io::{FileIO, FileIOBuilder};
-    use crate::spec::{CommitKind, DataType, IntType, Schema, Snapshot, TableSchema};
+    use crate::spec::{CommitKind, DataType, IntType, Schema, SchemaChange, Snapshot, TableSchema};
     use crate::table::{SnapshotManager, Table, TagManager};
     use arrow_array::{Int32Array, RecordBatch};
     use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
@@ -558,6 +558,100 @@ mod tests {
         assert_eq!(traveled.travel_snapshot().map(|s| s.id()), Some(1));
         let recopied = traveled.copy_with_options(options(&[("scan.version", "2")]));
         assert!(recopied.travel_snapshot().is_none());
+    }
+
+    fn grouped_schema() -> TableSchema {
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("ts", DataType::Int(IntType::new()))
+            .column("seq", DataType::Int(IntType::new()))
+            .column("amount", DataType::Int(IntType::new()))
+            .column("tax", DataType::Int(IntType::new()))
+            .primary_key(["id"])
+            .option("bucket", "1")
+            .option("merge-engine", "partial-update")
+            .option("fields.ts.sequence-group", "amount")
+            .option("fields.seq.sequence-group", "tax")
+            .build()
+            .unwrap();
+        TableSchema::new(0, &schema)
+    }
+
+    #[test]
+    fn test_historical_options_restore_reassigned_sequence_groups() {
+        let original = grouped_schema()
+            .copy_with_options(options(&[("fields.amount.aggregate-function", "sum")]));
+        let current = original
+            .apply_changes(vec![
+                SchemaChange::rename_column("ts".into(), "event_time".into()),
+                SchemaChange::set_option("fields.event_time.sequence-group".into(), "tax".into()),
+                SchemaChange::set_option("fields.seq.sequence-group".into(), "amount".into()),
+                SchemaChange::remove_option("fields.amount.aggregate-function".into()),
+                SchemaChange::set_option("fields.tax.aggregate-function".into(), "sum".into()),
+            ])
+            .unwrap();
+        let io = FileIOBuilder::new("memory").build().unwrap();
+        let table = make_table(&io, "memory:/reassigned", current);
+        assert_eq!(
+            &table.historical_field_options(&original),
+            original.options()
+        );
+    }
+
+    #[test]
+    fn test_historical_options_preserve_overrides_and_unrelated_groups() {
+        let delete = "partial-update.remove-record-on-sequence-group";
+        let original = grouped_schema().copy_with_options(options(&[
+            (delete, "ts"),
+            ("fields.ts.sequence-group.sort-order", "descending"),
+            ("fields.amount.aggregate-function", "sum"),
+            ("fields.tax.aggregate-function", "min"),
+        ]));
+        let current = original
+            .apply_changes(vec![
+                SchemaChange::rename_column("ts".into(), "event_time".into()),
+                SchemaChange::rename_column("amount".into(), "total".into()),
+                SchemaChange::set_option(delete.into(), "event_time".into()),
+                SchemaChange::set_option("fields.tax.aggregate-function".into(), "max".into()),
+            ])
+            .unwrap();
+        let io = FileIOBuilder::new("memory").build().unwrap();
+        let table = make_table(&io, "memory:/renamed", current)
+            .copy_with_options(options(&[("fields.amount.aggregate-function", "max")]))
+            .copy_with_options(options(&[("scan.version", "1")]));
+        let expected = original.copy_with_options(options(&[
+            ("fields.amount.aggregate-function", "max"),
+            ("fields.tax.aggregate-function", "max"),
+            ("scan.version", "1"),
+        ]));
+        assert_eq!(
+            &table.historical_field_options(&original),
+            expected.options()
+        );
+    }
+
+    #[test]
+    fn test_group_rename_preserves_sum_moved_from_default_to_field() {
+        let original = grouped_schema()
+            .copy_with_options(options(&[("fields.default-aggregate-function", "sum")]));
+        let io = FileIOBuilder::new("memory").build().unwrap();
+        for (old, new) in [("ts", "event_time"), ("amount", "total")] {
+            let current = original
+                .apply_changes(vec![
+                    SchemaChange::remove_option("fields.default-aggregate-function".into()),
+                    SchemaChange::set_option(
+                        "fields.amount.aggregate-function".into(),
+                        "sum".into(),
+                    ),
+                    SchemaChange::rename_column(old.into(), new.into()),
+                ])
+                .unwrap();
+            let table = make_table(&io, "memory:/default", current);
+            let restored = table.historical_field_options(&original);
+            assert_eq!(restored["fields.amount.aggregate-function"], "sum");
+            assert!(!restored.contains_key("fields.default-aggregate-function"));
+            assert!(!restored.contains_key("fields.tax.aggregate-function"));
+        }
     }
 
     #[tokio::test]

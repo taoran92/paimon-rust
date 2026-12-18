@@ -46,7 +46,7 @@ pub(crate) use core_options::TimeTravelSelector;
 pub use core_options::*;
 
 mod partial_update;
-pub(crate) use partial_update::PartialUpdateConfig;
+pub(crate) use partial_update::{restore_renamed_partial_update_options, PartialUpdateConfig};
 
 mod aggregation;
 pub(crate) use aggregation::{

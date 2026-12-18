@@ -17,8 +17,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::aggregation::{is_known_aggregator_name, validate_aggregator_for_type};
-use crate::spec::DataField;
+use super::aggregation::{
+    aggregation_option_field, is_known_aggregator_name, validate_aggregator_for_type,
+};
+use crate::spec::{DataField, TableSchema};
 
 const MERGE_ENGINE_OPTION: &str = "merge-engine";
 const PARTIAL_UPDATE_ENGINE: &str = "partial-update";
@@ -559,6 +561,122 @@ impl<'a> PartialUpdateConfig<'a> {
         keys.sort();
         keys
     }
+}
+
+/// Restore a renamed group as a unit, leaving unrelated groups and explicit
+/// read options alone.
+pub(crate) fn restore_renamed_partial_update_options(
+    historical: &TableSchema,
+    current: &TableSchema,
+    overrides: &HashSet<String>,
+    options: &mut HashMap<String, String>,
+) {
+    let keys = renamed_partial_update_keys(historical, current);
+    if keys.is_empty() {
+        return;
+    }
+
+    // Remove the current bindings first, including keys absent in the snapshot.
+    options.retain(|key, _| !keys.contains(key.as_str()) || overrides.contains(key));
+    for &key in &keys {
+        if !overrides.contains(key) {
+            if let Some(value) = historical.options().get(key) {
+                options.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+
+    // A group with no aggregate accepts NULL updates. If the defaults differ,
+    // scope each default to its own groups so an absent default stays absent.
+    let default = FIELDS_DEFAULT_AGG_FUNCTION_OPTION;
+    if overrides.contains(default)
+        || historical.options().get(default) == current.options().get(default)
+    {
+        return;
+    }
+    options.remove(default);
+    for (schema, restored) in [(historical, true), (current, false)] {
+        let Some(function) = schema.options().get(default) else {
+            continue;
+        };
+        for (key, value) in schema.options() {
+            if !is_fields_option_with_suffix(key, SEQUENCE_GROUP_SUFFIX)
+                || keys.contains(key.as_str()) != restored
+            {
+                continue;
+            }
+            for field in value.split(',').map(str::trim) {
+                let key = format!("{FIELDS_PREFIX}{field}{AGGREGATION_FUNCTION_SUFFIX}");
+                options.entry(key).or_insert_with(|| function.clone());
+            }
+        }
+    }
+}
+
+/// Look at both schemas: a rename can change an option's key, its value, or
+/// leave both names present with their meanings swapped.
+fn renamed_partial_update_keys<'a>(
+    historical: &'a TableSchema,
+    current: &'a TableSchema,
+) -> HashSet<&'a str> {
+    let mut restore = HashSet::new();
+    if historical.primary_keys().is_empty()
+        || !PartialUpdateConfig::new(historical.options()).is_enabled()
+        || !PartialUpdateConfig::new(current.options()).is_enabled()
+    {
+        return restore;
+    }
+
+    let old_names: HashMap<_, _> = historical
+        .fields()
+        .iter()
+        .map(|f| (f.id(), f.name()))
+        .collect();
+    let mut renamed = HashSet::new();
+    for field in current.fields() {
+        if let Some(&old) = old_names.get(&field.id()) {
+            if old != field.name() {
+                renamed.extend([old, field.name()]);
+            }
+        }
+    }
+    if renamed.is_empty() {
+        return restore;
+    }
+
+    // A protected field can move between groups. Follow references in both
+    // directions so the new group cannot keep claiming the restored field.
+    let mut fields_by_key = HashMap::<&str, Vec<&str>>::new();
+    let mut keys_by_field = HashMap::<&str, Vec<&str>>::new();
+    for (key, value) in historical.options().iter().chain(current.options()) {
+        let mut link = |list: &'a str| {
+            for field in list.split(',').map(str::trim) {
+                fields_by_key.entry(key).or_default().push(field);
+                keys_by_field.entry(field).or_default().push(key);
+            }
+        };
+        if key == PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP_OPTION {
+            link(value);
+        } else if let Some(inner) = key.strip_prefix(FIELDS_PREFIX) {
+            if let Some(ordering) = inner.strip_suffix(SEQUENCE_GROUP_SUFFIX) {
+                link(ordering);
+                link(value);
+            } else if let Some(ordering) = inner.strip_suffix(SEQUENCE_GROUP_SORT_ORDER_SUFFIX) {
+                link(ordering);
+            } else if let Some(field) = aggregation_option_field(key) {
+                keys_by_field.entry(field).or_default().push(key);
+            }
+        }
+    }
+    let mut pending: Vec<_> = renamed.into_iter().collect();
+    while let Some(field) = pending.pop() {
+        for key in keys_by_field.remove(field).unwrap_or_default() {
+            if restore.insert(key) {
+                pending.extend(fields_by_key.remove(key).unwrap_or_default());
+            }
+        }
+    }
+    restore
 }
 
 fn is_unsupported_partial_update_option(key: &str) -> bool {
